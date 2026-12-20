@@ -66,6 +66,7 @@
   .hit .h2{color:var(--mut);font-size:.82rem}
   .badge{font-size:.7rem;background:var(--ok);color:#04210f;border-radius:999px;padding:1px 8px;margin-left:6px;font-weight:700;vertical-align:1px}
   .badge.u{background:#3a4a63;color:var(--txt)}
+  .badge.r{background:#a995ff;color:#150c3d}
   .matwrap{overflow-x:auto}
   .mat{border-collapse:separate;border-spacing:1px;font-size:.7rem}
   .mat th{color:var(--mut);font-weight:400;padding:0 2px;white-space:nowrap}
@@ -439,6 +440,7 @@ async function render(){
   const recs = sortRecs(await dbAll()).reverse();
   $('count').textContent = recs.length + (recs.length === 1 ? ' registo' : ' registos');
   if ($('bandas').open) resumoBandas();
+  regEst = null; agendarPesquisa(); agendarNome();          // os Registos mudaram: atualizar as etiquetas REGISTADA
   const list = $('list');
   list.textContent = '';
   if (!recs.length){
@@ -654,11 +656,69 @@ function contextoTempo(){
 }
 const fmtKhz = hz => String(hz / 1000);
 
+/* ---------- estações que já estão nos Registos ----------
+   O nome da base e o nome escrito nos registos raramente coincidem letra a letra
+   ("Radio Romania Int." / "Radio Romania Internacional"), por isso comparam-se por
+   palavras: sem maiúsculas, acentos, pontuação, texto entre parênteses nem palavras
+   genéricas (radio, the, of, de…), e aceitando abreviaturas e variantes de grafia. */
+const GENERICAS = new Set(['radio', 'the', 'of', 'de', 'da', 'do', 'del', 'la', 'le', 'el', 'los', 'las', 'and', 'e', 'y']);
+let regEst = null, regCache = new Map();
+
+function tokensEst(s){
+  return normNome(String(s || '').replace(/\s*\(.*$/, ' ')).split(' ').filter(x => x && !GENERICAS.has(x)).map(x => x === 'intl' ? 'int' : x);
+}
+function prefComum(a, b){
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return i;
+}
+function tokIgual(a, b){
+  if (a === b) return true;
+  if (/^\d+$/.test(a) || /^\d+$/.test(b)) return false;      // números só se forem iguais ("292" ≠ "2920")
+  const m = Math.min(a.length, b.length);
+  if (m >= 3 && (a.startsWith(b) || b.startsWith(a))) return true;   // "int" ~ "internacional"
+  return m >= 6 && prefComum(a, b) >= 6;                              // "internacional" ~ "international"
+}
+function mesmaEst(a, b){
+  return a.length > 0 && a.length === b.length && a.every((t, i) => tokIgual(t, b[i]));
+}
+async function garantirRegistos(){
+  if (regEst) return;
+  const m = new Map();
+  for (const r of await dbAll()){
+    const tok = tokensEst(r.estacao);
+    if (!tok.length) continue;
+    const k = tok.join(' ');
+    let o = m.get(k);
+    if (!o) m.set(k, o = { tok, n: 0, ult: '', freqs: new Set() });
+    o.n++; o.freqs.add(r.freq_hz);
+    const d = (r.data || '') + (r.hora || '');
+    if (d > o.ult) o.ult = d;
+  }
+  regCache = new Map();
+  regEst = [...m.values()];
+}
+function registoDe(nome){                                      // null se não está nos Registos
+  if (!regEst) return null;
+  if (regCache.has(nome)) return regCache.get(nome);
+  const t = tokensEst(nome);
+  let info = null;
+  if (t.length) for (const o of regEst) if (mesmaEst(t, o.tok)){
+    info = info || { n: 0, ult: '', freqs: new Set() };
+    info.n += o.n;
+    if (o.ult > info.ult) info.ult = o.ult;
+    o.freqs.forEach(f => info.freqs.add(f));
+  }
+  regCache.set(nome, info);
+  return info;
+}
+
 function entradas(rows, ctx, hz){
   return rows.map(r => ({
     r, util: isUtil(r), diff: hz === undefined ? 0 : r[0] - hz,
     on: ctx ? ativa(r, ctx.wd, ctx.t) : false,
-    prox: ctx ? minAteInicio(r, ctx.wd, ctx.t) : Infinity
+    prox: ctx ? minAteInicio(r, ctx.wd, ctx.t) : Infinity,
+    reg: registoDe(r[1])
   }));
 }
 
@@ -686,6 +746,14 @@ function criarHit(e, ctx, modo){
   const h1 = document.createElement('div'); h1.className = 'h1';
   h1.textContent = modo === 'nome' ? fmtKhz(r[0]) + ' kHz · ' + (r[1] || '(sem nome)') : (r[1] || '(sem nome)');
   if (e.on){ const b = document.createElement('span'); b.className = 'badge'; b.textContent = 'ATIVA'; h1.appendChild(b); }
+  if (e.reg){
+    const b = document.createElement('span'); b.className = 'badge r'; b.textContent = 'REGISTADA';
+    const u = e.reg.ult;
+    b.title = e.reg.n + (e.reg.n === 1 ? ' escuta' : ' escutas') + ' nos Registos' +
+      (u.length >= 8 ? ' · última ' + u.slice(6, 8) + '/' + u.slice(4, 6) + '/' + u.slice(0, 4) : '') +
+      ' · ' + (e.reg.freqs.has(r[0]) ? 'já ouvida nesta frequência' : 'noutra frequência');
+    h1.appendChild(b);
+  }
   if (e.util){ const b = document.createElement('span'); b.className = 'badge u'; b.textContent = 'dados'; h1.appendChild(b); }
   const h2 = document.createElement('div'); h2.className = 'h2';
   const parts = [hhmm(r[4]) + '–' + hhmm(r[5]) + 'z', diasTxt(r[2]), linguaTxt(r[3]),
@@ -753,6 +821,8 @@ async function pesquisar(){
     const ctx = contextoTempo();
     const verUtil = $('pUtil').checked, soAtivas = $('pAtivas').checked;
 
+    await garantirRegistos();
+    if (seq !== pesqSeq) return;
     let es = entradas(found, ctx, hz);
     const ocultas = verUtil ? 0 : es.filter(e => e.util).length;
     if (!verUtil) es = es.filter(e => !e.util);
@@ -814,6 +884,8 @@ async function pesquisarNome(){
     const ctx = contextoTempo();
     const verUtil = $('sUtil').checked, soAtivas = $('sAtivas').checked;
 
+    await garantirRegistos();
+    if (seq !== nomeSeq) return;
     let es = entradas(rows, ctx);
     const ocultas = verUtil ? 0 : es.filter(e => e.util).length;
     if (!verUtil) es = es.filter(e => !e.util);
