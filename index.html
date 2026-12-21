@@ -232,7 +232,7 @@
     <button type="button" id="btnShare">Partilhar CSV</button>
     <button type="button" class="sec" id="btnDown">Descarregar CSV</button>
     <button type="button" class="sec" id="btnImport">Importar escutas (CSV)</button>
-    <button type="button" class="sec" id="btnClear">Apagar tudo</button>
+    <button type="button" class="sec" id="btnClear">Apagar registos com +7 dias</button>
   </div>
   <input type="file" id="fileImport" accept=".csv,text/csv" style="display:none">
   <div class="hint">Exporta com regularidade: se limpares os dados do Chrome, os registos guardados no telemóvel perdem-se.</div>
@@ -334,7 +334,7 @@ function csvCell(v){
 }
 function sortRecs(recs){
   return recs.slice().sort((a, b) =>
-    (a.data + a.hora).localeCompare(b.data + b.hora) || a.id - b.id);
+    ((a.data || '') + (a.hora || '')).localeCompare((b.data || '') + (b.hora || '')) || a.id - b.id);
 }
 function buildCsv(recs){
   const lines = [FIELDS.join(',')];
@@ -662,7 +662,17 @@ const fmtKhz = hz => String(hz / 1000);
    palavras: sem maiúsculas, acentos, pontuação, texto entre parênteses nem palavras
    genéricas (radio, the, of, de…), e aceitando abreviaturas e variantes de grafia. */
 const GENERICAS = new Set(['radio', 'the', 'of', 'de', 'da', 'do', 'del', 'la', 'le', 'el', 'los', 'las', 'and', 'e', 'y']);
-let regEst = null, regCache = new Map();
+let regEst = null, regCache = new Map(), regT = 0;
+const REG_HORAS = 6;                                            // a etiqueta só conta registos das últimas 6 h
+const APAGAR_DIAS = 7;                                          // "Apagar" remove só registos com mais de 7 dias
+function utcStamp(ms){                                          // AAAAMMDDHHMM em UTC
+  const d = new Date(ms), z = (n, l = 2) => String(n).padStart(l, '0');
+  return z(d.getUTCFullYear(), 4) + z(d.getUTCMonth() + 1) + z(d.getUTCDate()) + z(d.getUTCHours()) + z(d.getUTCMinutes());
+}
+function stampReg(r){                                           // AAAAMMDDHHMM do registo ou '' se incompleto
+  const d = String(r.data || ''), h = String(r.hora || '').padStart(4, '0');
+  return /^\d{8}$/.test(d) && /^\d{4}$/.test(h) ? d + h : '';
+}
 
 function tokensEst(s){
   return normNome(String(s || '').replace(/\s*\(.*$/, ' ')).split(' ').filter(x => x && !GENERICAS.has(x)).map(x => x === 'intl' ? 'int' : x);
@@ -683,20 +693,23 @@ function mesmaEst(a, b){
   return a.length > 0 && a.length === b.length && a.every((t, i) => tokIgual(t, b[i]));
 }
 async function garantirRegistos(){
-  if (regEst) return;
+  if (regEst && Date.now() - regT < 30000) return;              // refresca de 30 em 30 s (a janela de 6 h avança)
   const m = new Map();
+  const corte = utcStamp(Date.now() - REG_HORAS * 3600000);
   for (const r of await dbAll()){
+    const st = stampReg(r);
+    if (!st || st < corte) continue;                            // fora das últimas 6 h (ou sem data/hora válidas)
     const tok = tokensEst(r.estacao);
     if (!tok.length) continue;
     const k = tok.join(' ');
     let o = m.get(k);
     if (!o) m.set(k, o = { tok, n: 0, ult: '', freqs: new Set() });
     o.n++; o.freqs.add(r.freq_hz);
-    const d = (r.data || '') + (r.hora || '');
-    if (d > o.ult) o.ult = d;
+    if (st > o.ult) o.ult = st;
   }
   regCache = new Map();
   regEst = [...m.values()];
+  regT = Date.now();
 }
 function registoDe(nome){                                      // null se não está nos Registos
   if (!regEst) return null;
@@ -749,8 +762,8 @@ function criarHit(e, ctx, modo){
   if (e.reg){
     const b = document.createElement('span'); b.className = 'badge r'; b.textContent = 'REGISTADA';
     const u = e.reg.ult;
-    b.title = e.reg.n + (e.reg.n === 1 ? ' escuta' : ' escutas') + ' nos Registos' +
-      (u.length >= 8 ? ' · última ' + u.slice(6, 8) + '/' + u.slice(4, 6) + '/' + u.slice(0, 4) : '') +
+    b.title = e.reg.n + (e.reg.n === 1 ? ' escuta' : ' escutas') + ' nas últimas ' + REG_HORAS + ' h' +
+      ' · última ' + u.slice(6, 8) + '/' + u.slice(4, 6) + ' às ' + u.slice(8, 10) + ':' + u.slice(10, 12) + 'z' +
       ' · ' + (e.reg.freqs.has(r[0]) ? 'já ouvida nesta frequência' : 'noutra frequência');
     h1.appendChild(b);
   }
@@ -1090,9 +1103,13 @@ $('btnShare').onclick = partilhar;
 $('btnImport').onclick = () => $('fileImport').click();
 $('fileImport').onchange = e => { if (e.target.files[0]) importar(e.target.files[0]); e.target.value = ''; };
 $('btnClear').onclick = async () => {
-  if (!confirm('Apagar TODOS os registos deste telemóvel?\nExporta primeiro um CSV!')) return;
-  if (!confirm('Tens a certeza? Esta ação não pode ser desfeita.')) return;
-  await dbClear(); resetForm(); render(); toast('Tudo apagado.');
+  const corte = utcStamp(Date.now() - APAGAR_DIAS * 86400000);
+  const velhos = (await dbAll()).filter(r => { const st = stampReg(r); return st && st < corte; });
+  if (!velhos.length){ toast('Não há registos com mais de ' + APAGAR_DIAS + ' dias.'); return; }
+  if (!confirm('Apagar ' + velhos.length + (velhos.length === 1 ? ' registo' : ' registos') +
+      ' com mais de ' + APAGAR_DIAS + ' dias?\nOs restantes ficam guardados.\nExporta primeiro um CSV!')) return;
+  for (const r of velhos) await dbDel(r.id);
+  resetForm(); render(); toast(velhos.length + (velhos.length === 1 ? ' registo apagado.' : ' registos apagados.'));
 };
 
 setInterval(() => { if (autoTime && editingId === null) setNow(); }, 15000);
