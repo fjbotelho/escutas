@@ -703,26 +703,30 @@ async function garantirRegistos(){
     if (!tok.length) continue;
     const k = tok.join(' ');
     let o = m.get(k);
-    if (!o) m.set(k, o = { tok, n: 0, ult: '', freqs: new Set() });
-    o.n++; o.freqs.add(r.freq_hz);
-    if (st > o.ult) o.ult = st;
+    if (!o) m.set(k, o = { tok, f: new Map() });
+    let q = o.f.get(r.freq_hz);
+    if (!q) o.f.set(r.freq_hz, q = { n: 0, ult: '' });
+    q.n++;
+    if (st > q.ult) q.ult = st;
   }
   regCache = new Map();
   regEst = [...m.values()];
   regT = Date.now();
 }
-function registoDe(nome){                                      // null se não está nos Registos
+function registoDe(nome, hz){                                  // null se esta estação NESTA frequência não está nos Registos
   if (!regEst) return null;
-  if (regCache.has(nome)) return regCache.get(nome);
+  const ck = nome + '|' + hz;
+  if (regCache.has(ck)) return regCache.get(ck);
   const t = tokensEst(nome);
   let info = null;
   if (t.length) for (const o of regEst) if (mesmaEst(t, o.tok)){
-    info = info || { n: 0, ult: '', freqs: new Set() };
-    info.n += o.n;
-    if (o.ult > info.ult) info.ult = o.ult;
-    o.freqs.forEach(f => info.freqs.add(f));
+    const q = o.f.get(hz);                                     // mesma estação e mesma frequência
+    if (!q) continue;
+    info = info || { n: 0, ult: '' };
+    info.n += q.n;
+    if (q.ult > info.ult) info.ult = q.ult;
   }
-  regCache.set(nome, info);
+  regCache.set(ck, info);
   return info;
 }
 
@@ -731,7 +735,7 @@ function entradas(rows, ctx, hz){
     r, util: isUtil(r), diff: hz === undefined ? 0 : r[0] - hz,
     on: ctx ? ativa(r, ctx.wd, ctx.t) : false,
     prox: ctx ? minAteInicio(r, ctx.wd, ctx.t) : Infinity,
-    reg: registoDe(r[1])
+    reg: registoDe(r[1], r[0])
   }));
 }
 
@@ -764,7 +768,7 @@ function criarHit(e, ctx, modo){
     const u = e.reg.ult;
     b.title = e.reg.n + (e.reg.n === 1 ? ' escuta' : ' escutas') + ' nas últimas ' + REG_HORAS + ' h' +
       ' · última ' + u.slice(6, 8) + '/' + u.slice(4, 6) + ' às ' + u.slice(8, 10) + ':' + u.slice(10, 12) + 'z' +
-      ' · ' + (e.reg.freqs.has(r[0]) ? 'já ouvida nesta frequência' : 'noutra frequência');
+      ' · nesta frequência';
     h1.appendChild(b);
   }
   if (e.util){ const b = document.createElement('span'); b.className = 'badge u'; b.textContent = 'dados'; h1.appendChild(b); }
